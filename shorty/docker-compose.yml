@@ -1,0 +1,135 @@
+services:
+  # -------------------------------------------
+  # CORE DATA INFRASTRUCTURE
+  # -------------------------------------------
+  db:
+    image: mysql:8.0
+    container_name: shorty-db
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:latest
+    container_name: shorty-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # -------------------------------------------
+  # ANALYTICS DATA PIPELINE INFRASTRUCTURE
+  # -------------------------------------------
+  kafka:
+    image: confluentinc/cp-kafka:latest
+    container_name: kafka
+    ports:
+      - "29092:29092"
+    environment:
+      KAFKA_PROCESS_ROLES: 'broker,controller'
+      KAFKA_NODE_ID: 1
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:29093'
+      KAFKA_LISTENERS: 'PLAINTEXT://kafka:9092,PLAINTEXT_HOST://0.0.0.0:29092,CONTROLLER://kafka:29093'
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092'
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT'
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      CLUSTER_ID: 'ciWo7jAlRWClzEolH2Ablg'
+    command: >
+      bash -c "
+        if [ ! -f /var/lib/kafka/data/cluster_id ]; then
+          kafka-storage format --config /etc/kafka/kafka.properties --cluster-id $$CLUSTER_ID --ignore-formatted;
+        fi;
+        /etc/confluent/docker/run"
+
+  elasticsearch:
+    image: elasticsearch:8.9.0
+    container_name: elasticsearch
+    ports:
+      - "9200:9200"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+
+  # -------------------------------------------
+  # APPLICATION SERVICES
+  # -------------------------------------------
+  app:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://db:3306/${MYSQL_DATABASE}?user=root&password=${MYSQL_ROOT_PASSWORD}
+      SPRING_REDIS_HOST: redis
+      SPRING_REDIS_PORT: 6379
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    deploy:
+      replicas: 3
+
+  # --- NEW: THE ANALYTICS CONSUMER SERVICE ---
+  analytics-consumer:
+    build:
+      # This tells Docker to build using the Dockerfile inside the 'analytics-consumer' folder
+      context: ../analytics-consumer
+    container_name: analytics-consumer
+    depends_on:
+      kafka:
+        condition: service_started
+      elasticsearch:
+        condition: service_started
+    environment:
+      # These environment variables override the 'localhost' values in the consumer's properties file
+      SPRING_KAFKA_CONSUMER_BOOTSTRAP_SERVERS: kafka:9092
+      SPRING_ELASTICSEARCH_URIS: http://elasticsearch:9200
+    restart: on-failure
+
+  nginx:
+    image: nginx:latest
+    container_name: nginx-lb
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf
+    depends_on:
+      - app
+
+  # --- NEW: THE VISUALIZATION SERVICE ---
+  grafana:
+    image: grafana/grafana-oss:10.2.0 # Using a specific version for stability
+    container_name: grafana
+    ports:
+      # Expose Grafana on port 3000 on your host machine
+      - "3000:3000"
+    volumes:
+      # This makes your Grafana dashboards and configurations persistent
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - elasticsearch # Grafana needs Elasticsearch to be running to connect to it
+
+volumes:
+  mysql_data:
+  es_data:
+  grafana_data:
